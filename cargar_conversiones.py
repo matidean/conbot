@@ -223,22 +223,31 @@ def cargar_fila(web, fila, guardar):
         EC.element_to_be_clickable(SEL_BTN_GUARDAR))
     boton_guardar.click()
 
-    # Le damos un momento a Cohen para procesar.
-    time.sleep(2)
-
-    # Sacamos una foto de como quedo la pantalla despues de guardar,
-    # para poder ver que paso. Se guarda en la carpeta logs.
+    # Al guardar bien, Cohen abre un cartel "La operacion se ha realizado
+    # con exito" con un boton Aceptar. Hay que cerrarlo, si no queda tapando
+    # el formulario y la fila siguiente falla. Buscamos el boton Aceptar
+    # por su texto y lo apretamos.
     try:
-        if not os.path.exists("logs"):
-            os.makedirs("logs")
-        foto = os.path.join(
-            "logs",
-            "guardado_" + str(fila["Comitente"]) + "_"
-            + datetime.now().strftime("%H-%M-%S") + ".png")
-        web.save_screenshot(foto)
-        return "Guardado apretado (foto: " + foto + ")"
+        aceptar = WebDriverWait(web, 10).until(
+            EC.element_to_be_clickable((
+                By.XPATH,
+                "//div[contains(@class,'modal')]//button[normalize-space()='Aceptar']"
+                " | //button[normalize-space()='Aceptar']")))
+        aceptar.click()
+        resultado = "OK (guardada)"
     except Exception:
-        return "Guardado apretado (no se pudo sacar foto)"
+        resultado = "GUARDADA pero no se pudo cerrar el cartel (revisar)"
+
+    # Esperamos a que el cartel realmente desaparezca antes de seguir.
+    try:
+        WebDriverWait(web, 10).until(
+            EC.invisibility_of_element_located((
+                By.XPATH, "//div[contains(@class,'modal-dialog')]")))
+    except Exception:
+        pass
+    time.sleep(1)
+
+    return resultado
 
 
 # =====================================================================
