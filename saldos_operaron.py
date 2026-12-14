@@ -45,8 +45,9 @@ BO_URL = os.getenv("BO_URL", "https://byma.cohen.com.ar").rstrip("/")
 BO_USUARIO = os.getenv("BYMA_USERNAME") or _conbot.get("COHEN_USUARIO") or ""
 BO_CLAVE = os.getenv("BYMA_PASSWORD") or _conbot.get("COHEN_CLAVE") or ""
 BO_OTP_SECRET = os.getenv("BYMA_OTP_SECRET_B32") or _conbot.get("COHEN_2FA") or ""
-# El código del BO cambia cada 60 segundos (no cada 30 como lo habitual)
-BO_TOTP_PERIODO = int(os.getenv("BYMA_TOTP_PERIOD", "60") or 60)
+# El código del BO cambia cada 30 segundos (verificado contra el autenticador del celular).
+# Variable propia a propósito: no se usa BYMA_TOTP_PERIOD (dice 60 y no coincide).
+BO_TOTP_PERIODO = int(os.getenv("SALDOS_TOTP_PERIODO", "30") or 30)
 BO_CLIENT_ID = os.getenv("BO_CLIENT_ID", "Bursatil")  # lo usa la web del BO, no es secreto
 
 SHEET_ID = os.getenv("SHEET_ID", "1lBrdARUWpD8ar_WyWFTlE9R5hbXwwArhyj4dC_qXcJU")
