@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 
 import pyotp
 import requests
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 # Busca el .env en la carpeta del script y en la de arriba (cohen-api/.env si está dentro de modules/)
@@ -33,17 +33,25 @@ for _env in (os.path.join(AQUI, "..", ".env"), os.path.join(AQUI, ".env")):
     if os.path.exists(_env):
         load_dotenv(_env, override=True)
 
+# Claves del BO, sin repetirlas en ningún lado. Se usan, en este orden:
+#   1) las BYMA_... del .env de cohen-api (las que usa el bot de Aranceles)
+#   2) las COHEN_... del .env del bot de conversión (~/conbot/.env)
+_CONBOT_ENV = os.getenv("CONBOT_ENV", "/root/conbot/.env")
+_conbot = dotenv_values(_CONBOT_ENV) if os.path.exists(_CONBOT_ENV) else {}
+
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 
 BO_URL = os.getenv("BO_URL", "https://byma.cohen.com.ar").rstrip("/")
-BO_USUARIO = os.getenv("BO_USUARIO", "")
-BO_CLAVE = os.getenv("BO_CLAVE", "")
-BO_OTP_SECRET = os.getenv("BO_OTP_SECRET", "")
+BO_USUARIO = os.getenv("BYMA_USERNAME") or _conbot.get("COHEN_USUARIO") or ""
+BO_CLAVE = os.getenv("BYMA_PASSWORD") or _conbot.get("COHEN_CLAVE") or ""
+BO_OTP_SECRET = os.getenv("BYMA_OTP_SECRET_B32") or _conbot.get("COHEN_2FA") or ""
+# El código del BO cambia cada 60 segundos (no cada 30 como lo habitual)
+BO_TOTP_PERIODO = int(os.getenv("BYMA_TOTP_PERIOD", "60") or 60)
 BO_CLIENT_ID = os.getenv("BO_CLIENT_ID", "Bursatil")  # lo usa la web del BO, no es secreto
 
 SHEET_ID = os.getenv("SHEET_ID", "1lBrdARUWpD8ar_WyWFTlE9R5hbXwwArhyj4dC_qXcJU")
 SHEET_HOJA = os.getenv("SHEET_HOJA", "saldos_cttes_operaron")
-GOOGLE_SA_JSON = os.getenv("GOOGLE_SA_JSON", "")
+GOOGLE_SA_JSON = os.getenv("GOOGLE_SA_JSON", "/home/workspace/cohen-api/google-credentials.json")
 
 ID_PESOS = 1
 INCLUYE_CARTERA_PROPIA = os.getenv("INCLUYE_CARTERA_PROPIA", "false").lower() == "true"
@@ -63,19 +71,62 @@ ENCABEZADO = [
 
 
 # ---------------------------------------------------------------- 1. Login
+def _semilla_2fa(valor: str) -> str:
+    """Acepta la semilla del autenticador en cualquiera de sus formas:
+    texto base32, 'otpauth://...' o 'otpauth-migration://...' (exportado de Google Authenticator)."""
+    import base64
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    v = valor.strip()
+    if v.startswith("otpauth://"):
+        return parse_qs(urlparse(v).query)["secret"][0]
+    if v.startswith("otpauth-migration://"):
+        datos = base64.b64decode(unquote(parse_qs(urlparse(v).query)["data"][0]) + "==")
+
+        def varint(b, i):
+            n = s = 0
+            while True:
+                c = b[i]; i += 1
+                n |= (c & 0x7F) << s; s += 7
+                if c < 0x80:
+                    return n, i
+
+        def campos(b):
+            i = 0
+            while i < len(b):
+                k, i = varint(b, i)
+                num, tipo = k >> 3, k & 7
+                if tipo == 0:
+                    val, i = varint(b, i)
+                elif tipo == 2:
+                    largo, i = varint(b, i)
+                    val, i = b[i:i + largo], i + largo
+                else:
+                    raise ValueError("Formato de 2FA no reconocido")
+                yield num, val
+
+        for num, val in campos(datos):
+            if num == 1:  # primera cuenta del exportado
+                for n2, v2 in campos(val):
+                    if n2 == 1:
+                        return base64.b32encode(v2).decode().rstrip("=")
+        raise ValueError("No encontré la semilla dentro del otpauth-migration")
+    return v.replace(" ", "")
+
+
 def login_bo() -> requests.Session:
     """Entra al BO igual que la pantalla de login y devuelve una sesión con el token puesto."""
-    faltan = [n for n, v in [("BO_USUARIO", BO_USUARIO), ("BO_CLAVE", BO_CLAVE),
-                             ("BO_OTP_SECRET", BO_OTP_SECRET)] if not v]
+    faltan = [n for n, v in [("usuario (BYMA_USERNAME)", BO_USUARIO), ("clave (BYMA_PASSWORD)", BO_CLAVE),
+                             ("2FA (BYMA_OTP_SECRET_B32)", BO_OTP_SECRET)] if not v]
     if faltan:
-        raise RuntimeError(f"Faltan datos en el .env: {', '.join(faltan)}")
+        raise RuntimeError(f"Falta {', '.join(faltan)} en cohen-api/.env (ni lo encontré en {_CONBOT_ENV})")
 
     s = requests.Session()
     datos = {
         "grant_type": "password",
         "username": BO_USUARIO,
         "password": BO_CLAVE,
-        "codigo": pyotp.TOTP(BO_OTP_SECRET).now(),
+        "codigo": pyotp.TOTP(_semilla_2fa(BO_OTP_SECRET), interval=BO_TOTP_PERIODO).now(),
         "client_id": BO_CLIENT_ID,
     }
     r = s.post(f"{BO_URL}/token", data=datos, timeout=30)
