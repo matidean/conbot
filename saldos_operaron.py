@@ -57,18 +57,19 @@ GOOGLE_SA_JSON = os.getenv("GOOGLE_SA_JSON", "/home/workspace/cohen-api/google-c
 ID_PESOS = 1
 INCLUYE_CARTERA_PROPIA = os.getenv("INCLUYE_CARTERA_PROPIA", "false").lower() == "true"
 
+# Mismo orden que la hoja de Fede: A..H = reporte del BO + ENTERO
 ENCABEZADO = [
-    "Fecha reporte",
     "Comitente",
     "Nombre",
-    "Comercial",
-    "Saldo a fecha",
-    "Op. CI con boleto pendiente",
+    "Moneda",
+    "Saldo a Fecha",
+    "Op. Contado Inmediato c/ boleto pendiente",
     "Rescates",
-    "Saldo total",
-    "ENTERO (saldo total)",
-    "Actualizado",
+    "Saldo Total",
+    "ENTERO",
 ]
+# Índices de columnas (para no confundirse)
+C_COMIT, C_NOMBRE, C_MON, C_SALDO, C_CI, C_RESC, C_TOTAL, C_ENT = range(8)
 
 
 # ---------------------------------------------------------------- 1. Login
@@ -191,35 +192,55 @@ def entero(x: float) -> int:
 
 
 def armar_filas(datos: list[dict], fecha: str) -> list[list]:
-    ahora = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
     salida = []
     for d in datos:
         saldo_total = a_numero(d.get("saldoTotal"))
         salida.append([
-            fecha,
             d.get("comitenteNumero"),
             d.get("comitenteDescripcion", ""),
-            d.get("comercial", ""),
+            d.get("monedaDescripcion", "Pesos"),
             a_numero(d.get("saldoAFecha")),
             a_numero(d.get("importeTotalOperacionesContadoInmediatoConBoletoPendiente")),
             a_numero(d.get("importeTotalRescates")),
             saldo_total,
             entero(saldo_total),
-            ahora,
         ])
-    salida.sort(key=lambda f: f[7])  # los más negativos arriba
+    salida.sort(key=lambda f: f[C_TOTAL])  # los más negativos arriba
     return salida
 
 
+def lista_mesa(filas: list[list]) -> list[list]:
+    """La lista que se copia para la mesa: solo cuentas en negativo -> comitente, nombre, ENTERO."""
+    return [[f[C_COMIT], f[C_NOMBRE], f[C_ENT]] for f in filas if f[C_TOTAL] < 0]
+
+
 # ---------------------------------------------------------------- 4. Pegar en la planilla
-def pegar_en_sheet(filas: list[list]) -> None:
+def pegar_en_sheet(filas: list[list], fecha: str) -> None:
+    """Deja la hoja así:
+       A:H  -> reporte completo (igual que lo pega Fede) con ENTERO en H
+       J:L  -> PARA LA MESA: solo las cuentas en negativo (comitente, nombre, ENTERO)
+       N1:N2 -> fecha del reporte y hora de actualización
+    """
     import gspread
     if not GOOGLE_SA_JSON or not os.path.exists(GOOGLE_SA_JSON):
         raise RuntimeError(f"No encuentro el archivo de la cuenta de servicio de Google: '{GOOGLE_SA_JSON}'")
     gc = gspread.service_account(filename=GOOGLE_SA_JSON)
     hoja = gc.open_by_key(SHEET_ID).worksheet(SHEET_HOJA)
-    hoja.batch_clear([f"A:{chr(ord('A') + len(ENCABEZADO) - 1)}"])
-    hoja.update(range_name="A1", values=[ENCABEZADO] + filas, value_input_option="RAW")
+
+    mesa = lista_mesa(filas)
+    ahora = datetime.now(TZ).strftime("%d/%m/%Y %H:%M")
+    fecha_ar = datetime.strptime(fecha, "%Y-%m-%d").strftime("%d/%m/%Y")
+
+    hoja.batch_clear(["A:N"])
+    hoja.batch_update([
+        {"range": "A1", "values": [ENCABEZADO] + filas},
+        {"range": "J1", "values": [["PARA LA MESA", "Nombre", "ENTERO"]] + (mesa or [["(ninguna cuenta en negativo)", "", ""]])},
+        {"range": "N1", "values": [[f"Reporte del {fecha_ar}"], [f"Actualizado {ahora}"]]},
+    ], value_input_option="RAW")
+    hoja.format("D:G", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00"}})
+    hoja.format("H:H", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00"}})
+    hoja.format("L:L", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00"}})
+    hoja.format("A1:L1", {"textFormat": {"bold": True}})
 
 
 # ---------------------------------------------------------------- Todo junto
@@ -236,14 +257,14 @@ def ejecutar(fecha: str | None = None, prueba: bool = False) -> dict:
         datos = traer_reporte(s, fecha)
         filas = armar_filas(datos, fecha)
         if not prueba:
-            pegar_en_sheet(filas)
-        negativas = [f for f in filas if f[7] < 0]
+            pegar_en_sheet(filas, fecha)
+        negativas = lista_mesa(filas)
         return {
             "ok": True,
             "fecha": fecha,
             "cuentas": len(filas),
             "en_negativo": len(negativas),
-            "con_boleto_pendiente": sum(1 for f in filas if f[5] != 0),
+            "con_boleto_pendiente": sum(1 for f in filas if f[C_CI] != 0),
             "pegado_en_sheet": not prueba,
             "filas": filas,
         }
@@ -258,7 +279,12 @@ def texto_resumen(res: dict) -> str:
               f"{res['cuentas']} cuentas | {res['en_negativo']} en negativo | "
               f"{res['con_boleto_pendiente']} con boleto CI pendiente", ""]
     for f in res["filas"]:
-        lineas.append(f"{f[1]:>7}  {str(f[2])[:38]:<38}  saldo total {f[7]:>18,.2f}   ENTERO {f[8]:>15,}")
+        lineas.append(f"{f[C_COMIT]:>7}  {str(f[C_NOMBRE])[:38]:<38}  saldo total {f[C_TOTAL]:>18,.2f}   ENTERO {f[C_ENT]:>15,}")
+    lineas += ["", "PARA LA MESA:"] + [f"{c}  {str(n)[:38]:<38}  {e:,}" for c, n, e in lista_mesa(res["filas"])]
+    if not res.get("en_negativo"):
+        lineas.append("(ninguna cuenta en negativo)")
+    if res.get("pegado_en_sheet"):
+        lineas.append(f"\nPegado en la hoja '{SHEET_HOJA}'.")
     return "\n".join(lineas)
 
 
