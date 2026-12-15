@@ -55,6 +55,16 @@ SHEET_HOJA = os.getenv("SHEET_HOJA", "saldos_cttes_operaron")
 GOOGLE_SA_JSON = os.getenv("GOOGLE_SA_JSON", "/home/workspace/cohen-api/google-credentials.json")
 
 ID_PESOS = 1
+# Dólares: qué monedas del filtro "Moneda" del BO se traen (id:descripción, como en el BO).
+# Se pueden cambiar con SALDOS_MONEDAS_USD en el .env sin tocar el código.
+MONEDAS_USD = [
+    (int(x.split(":", 1)[0]), x.split(":", 1)[1])
+    for x in os.getenv(
+        "SALDOS_MONEDAS_USD",
+        "1006:Dolar MEP,1009:Dolar Cable,1005:Dolar Renta Local - 10.000,1003:Dolar Renta Exterior - 7.000",
+    ).split(",") if ":" in x
+]
+SHEET_HOJA_USD = os.getenv("SHEET_HOJA_USD", "saldos_cttes_operaron_usd")
 INCLUYE_CARTERA_PROPIA = os.getenv("INCLUYE_CARTERA_PROPIA", "false").lower() == "true"
 
 # Mismo orden que la hoja de Fede: A..H = reporte del BO + ENTERO
@@ -146,8 +156,9 @@ def login_bo() -> requests.Session:
 
 
 # ---------------------------------------------------------------- 2. Traer reporte
-def traer_reporte(s: requests.Session, fecha: str) -> list[dict]:
-    """Trae TODAS las cuentas que operaron en pesos para la fecha (YYYY-MM-DD)."""
+def traer_reporte(s: requests.Session, fecha: str, id_moneda: int = 1,
+                  desc_moneda: str = "Pesos") -> list[dict]:
+    """Trae TODAS las cuentas que operaron en esa moneda para la fecha (YYYY-MM-DD)."""
     filas, skip, tanda = [], 0, 500
     while True:
         cuerpo = {
@@ -157,10 +168,10 @@ def traer_reporte(s: requests.Session, fecha: str) -> list[dict]:
             "comitentes": [],
             "comerciales": [],
             "asesores": [],
-            "idMoneda": ID_PESOS,
+            "idMoneda": id_moneda,
             "fecha": f"{fecha}T00:00:00-03:00",
             "incluyeCarteraPropia": INCLUYE_CARTERA_PROPIA,
-            "monedaDescripcion": "Pesos",
+            "monedaDescripcion": desc_moneda,
         }
         r = s.post(f"{BO_URL}/api/reporteSaldosComitentesQueOperaron/list", json=cuerpo, timeout=60)
         r.raise_for_status()
@@ -205,71 +216,122 @@ def armar_filas(datos: list[dict], fecha: str) -> list[list]:
             saldo_total,
             entero(saldo_total),
         ])
-    salida.sort(key=lambda f: f[C_TOTAL])  # los más negativos arriba
+    salida.sort(key=lambda f: (f[C_MON] if f[C_MON] != "Pesos" else "", f[C_TOTAL]))  # por moneda, los más negativos arriba
     return salida
 
 
-def lista_mesa(filas: list[list]) -> list[list]:
-    """La lista que se copia para la mesa: solo cuentas en negativo -> comitente, nombre, ENTERO."""
+def lista_mesa(filas: list[list], con_moneda: bool = False) -> list[list]:
+    """La lista que se copia para la mesa: solo cuentas en negativo -> comitente, nombre, [moneda], ENTERO."""
+    if con_moneda:
+        return [[f[C_COMIT], f[C_NOMBRE], f[C_MON], f[C_ENT]] for f in filas if f[C_TOTAL] < 0]
     return [[f[C_COMIT], f[C_NOMBRE], f[C_ENT]] for f in filas if f[C_TOTAL] < 0]
 
 
 # ---------------------------------------------------------------- 4. Pegar en la planilla
-def pegar_en_sheet(filas: list[list], fecha: str) -> None:
+def pegar_en_sheet(filas: list[list], fecha: str, nombre_hoja: str = None, dolares: bool = False) -> None:
     """Deja la hoja así:
        A:H  -> reporte completo (igual que lo pega Fede) con ENTERO en H
        J:L  -> PARA LA MESA: solo las cuentas en negativo (comitente, nombre, ENTERO)
-       N1:N2 -> fecha del reporte y hora de actualización
+               (en dólares J:M, con la moneda: MEP, Cable, etc.)
+       O1:O2 -> fecha del reporte y hora de actualización
     """
     import gspread
     if not GOOGLE_SA_JSON or not os.path.exists(GOOGLE_SA_JSON):
         raise RuntimeError(f"No encuentro el archivo de la cuenta de servicio de Google: '{GOOGLE_SA_JSON}'")
     gc = gspread.service_account(filename=GOOGLE_SA_JSON)
-    hoja = gc.open_by_key(SHEET_ID).worksheet(SHEET_HOJA)
+    libro = gc.open_by_key(SHEET_ID)
+    nombre_hoja = nombre_hoja or SHEET_HOJA
+    try:
+        hoja = libro.worksheet(nombre_hoja)
+    except gspread.WorksheetNotFound:
+        hoja = libro.add_worksheet(title=nombre_hoja, rows=1000, cols=26)
 
-    mesa = lista_mesa(filas)
+    mesa = lista_mesa(filas, con_moneda=dolares)
     ahora = datetime.now(TZ).strftime("%d/%m/%Y %H:%M")
     fecha_ar = datetime.strptime(fecha, "%Y-%m-%d").strftime("%d/%m/%Y")
+    if dolares:
+        enc_mesa = ["PARA LA MESA (USD)", "Nombre", "Moneda", "ENTERO"]
+        vacio = [["(ninguna cuenta en negativo)", "", "", ""]]
+        col_entero_mesa = "M:M"
+    else:
+        enc_mesa = ["PARA LA MESA", "Nombre", "ENTERO"]
+        vacio = [["(ninguna cuenta en negativo)", "", ""]]
+        col_entero_mesa = "L:L"
 
-    hoja.batch_clear(["A:N"])
+    hoja.batch_clear(["A:O"])
     hoja.batch_update([
         {"range": "A1", "values": [ENCABEZADO] + filas},
-        {"range": "J1", "values": [["PARA LA MESA", "Nombre", "ENTERO"]] + (mesa or [["(ninguna cuenta en negativo)", "", ""]])},
-        {"range": "N1", "values": [[f"Reporte del {fecha_ar}"], [f"Actualizado {ahora}"]]},
+        {"range": "J1", "values": [enc_mesa] + (mesa or vacio)},
+        {"range": "O1", "values": [[f"Reporte del {fecha_ar}"], [f"Actualizado {ahora}"]]},
     ], value_input_option="RAW")
-    hoja.format("D:G", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00"}})
-    hoja.format("H:H", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00"}})
-    hoja.format("L:L", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00"}})
-    hoja.format("A1:L1", {"textFormat": {"bold": True}})
+    hoja.format("D:H", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00"}})
+    hoja.format(col_entero_mesa, {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00"}})
+    hoja.format("A1:M1", {"textFormat": {"bold": True}})
 
 
 # ---------------------------------------------------------------- Todo junto
 _candado = threading.Lock()
+_ARCHIVO_CANDADO = "/tmp/saldos_operaron.lock"
+
+
+def _traer_con_reintentos(fecha: str, intentos: int = 3) -> tuple[list[dict], list[dict]]:
+    """Entra al BO UNA vez y trae pesos y dólares. Si el BO responde con error (ej. 500),
+    espera y reintenta con un ingreso nuevo. Devuelve (pesos, dolares)."""
+    import time
+    ultimo = None
+    for n in range(1, intentos + 1):
+        try:
+            s = login_bo()
+            pesos = traer_reporte(s, fecha, ID_PESOS, "Pesos")
+            dolares = []
+            for id_m, desc in MONEDAS_USD:
+                dolares += traer_reporte(s, fecha, id_m, desc)
+            return pesos, dolares
+        except requests.HTTPError as e:
+            ultimo = e
+            if n < intentos:
+                time.sleep(4 * n)
+    raise RuntimeError(f"El BO respondió con error {intentos} veces seguidas: {ultimo}")
 
 
 def ejecutar(fecha: str | None = None, prueba: bool = False) -> dict:
     """Corre el proceso completo. Devuelve un resumen."""
+    import fcntl
+    # Candado entre procesos: si el botón, el menú y el horario automático se disparan
+    # a la vez, corre uno solo (dos ingresos simultáneos al BO se pisan la sesión).
+    archivo = open(_ARCHIVO_CANDADO, "w")
+    try:
+        fcntl.flock(archivo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        archivo.close()
+        return {"ok": False, "error": "Ya hay una actualización en curso, probá en un minuto"}
     if not _candado.acquire(blocking=False):
-        return {"ok": False, "error": "Ya hay una corrida en curso, probá en un minuto"}
+        archivo.close()
+        return {"ok": False, "error": "Ya hay una actualización en curso, probá en un minuto"}
     try:
         fecha = fecha or datetime.now(TZ).strftime("%Y-%m-%d")
-        s = login_bo()
-        datos = traer_reporte(s, fecha)
-        filas = armar_filas(datos, fecha)
+        datos_ars, datos_usd = _traer_con_reintentos(fecha)
+        filas = armar_filas(datos_ars, fecha)
+        filas_usd = armar_filas(datos_usd, fecha)
         if not prueba:
-            pegar_en_sheet(filas, fecha)
-        negativas = lista_mesa(filas)
+            pegar_en_sheet(filas, fecha, SHEET_HOJA, dolares=False)
+            pegar_en_sheet(filas_usd, fecha, SHEET_HOJA_USD, dolares=True)
         return {
             "ok": True,
             "fecha": fecha,
             "cuentas": len(filas),
-            "en_negativo": len(negativas),
+            "en_negativo": len(lista_mesa(filas)),
             "con_boleto_pendiente": sum(1 for f in filas if f[C_CI] != 0),
+            "usd_cuentas": len(filas_usd),
+            "usd_en_negativo": len(lista_mesa(filas_usd)),
             "pegado_en_sheet": not prueba,
             "filas": filas,
+            "filas_usd": filas_usd,
         }
     finally:
         _candado.release()
+        fcntl.flock(archivo, fcntl.LOCK_UN)
+        archivo.close()
 
 
 def texto_resumen(res: dict) -> str:
@@ -283,8 +345,20 @@ def texto_resumen(res: dict) -> str:
     lineas += ["", "PARA LA MESA:"] + [f"{c}  {str(n)[:38]:<38}  {e:,}" for c, n, e in lista_mesa(res["filas"])]
     if not res.get("en_negativo"):
         lineas.append("(ninguna cuenta en negativo)")
+
+    fu = res.get("filas_usd", [])
+    lineas += ["", "=" * 90,
+               f"Saldos en DÓLARES de cuentas que operaron - {res['fecha']}",
+               f"{len(fu)} cuentas | {res.get('usd_en_negativo', 0)} en negativo", ""]
+    for f in fu:
+        lineas.append(f"{f[C_COMIT]:>7}  {str(f[C_NOMBRE])[:30]:<30}  {str(f[C_MON])[:26]:<26}  "
+                      f"saldo total {f[C_TOTAL]:>14,.2f}   ENTERO {f[C_ENT]:>12,}")
+    lineas += ["", "PARA LA MESA (USD):"] + [f"{c}  {str(n)[:30]:<30}  {str(m)[:26]:<26}  {e:,}"
+                                             for c, n, m, e in lista_mesa(fu, con_moneda=True)]
+    if not res.get("usd_en_negativo"):
+        lineas.append("(ninguna cuenta en negativo)")
     if res.get("pegado_en_sheet"):
-        lineas.append(f"\nPegado en la hoja '{SHEET_HOJA}'.")
+        lineas.append(f"\nPegado en las hojas '{SHEET_HOJA}' (pesos) y '{SHEET_HOJA_USD}' (dólares).")
     return "\n".join(lineas)
 
 
@@ -306,6 +380,7 @@ def crear_blueprint():
         except Exception as e:  # noqa: BLE001
             return jsonify({"ok": False, "error": str(e)}), 500
         res.pop("filas", None)
+        res.pop("filas_usd", None)
         return jsonify(res), (200 if res.get("ok") else 409)
 
     return bp
